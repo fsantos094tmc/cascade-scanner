@@ -1,0 +1,14 @@
+# Generated YAML configs (users may run the scanner inside the repo)
+cascade_config_*.yaml
+
+# Editor / OS junk
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+
+# PowerShell transcripts
+PowerShell_transcript.*.txt
