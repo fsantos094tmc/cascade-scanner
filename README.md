@@ -111,17 +111,6 @@ The Service includes everything the scanner identifies plus:
 
 If you're a regulated SMB looking for managed local AI, [contact Fourier Systems](#about-fourier-systems).
 
-## Companion Tools
-
-The repository includes a small set of related utilities under [`tools/`](tools/):
-
-- **[Voice Renderer](tools/voice-renderer/)** — render plain-text files (transcripts, memos, briefings) to MP3 using Microsoft Edge's free neural TTS voices. Originally built to generate the Fourier Systems voice memo archive; works on any folder of `.txt` files.
-
-  ```bash
-  pip install edge-tts
-  python tools/voice-renderer/voice_renderer.py /path/to/transcripts --voice en-US-AriaNeural
-  ```
-
 ## Contributing
 
 Issues and pull requests welcome. See [`CONTRIBUTING.md`](CONTRIBUTING.md) for guidelines.
