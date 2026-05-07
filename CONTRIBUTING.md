@@ -4,7 +4,7 @@ Thanks for your interest in improving Cascade Scanner. This is a small, focused 
 
 ## Ground rules
 
-1. **Stay PowerShell-pure on the Windows scanner.** No Python, no .NET assemblies, no external CLI dependencies. The whole point is "one script, no installs."
+1. **Stay PowerShell-pure on the Windows scanner.** No Python, no .NET assemblies, no external CLI dependencies for `cascade-scanner.ps1`. The whole point is "one script, no installs." Companion utilities under `tools/` may use other languages where appropriate (e.g. the Python voice renderer).
 2. **Keep the YAML output spec-compliant.** If you change the output, update [`docs/SPEC.md`](docs/SPEC.md) and bump `spec_version`.
 3. **Backwards compatibility matters.** Other tools consume this YAML. Adding optional fields is fine. Removing fields or changing semantics requires a major version bump.
 
