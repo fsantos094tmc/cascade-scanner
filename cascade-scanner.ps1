@@ -38,6 +38,8 @@ $ModelData = @{
     "llama3.1:13b-q4_K_M"          = @{ MBPerLayer = 200; TotalLayers = 40; DiskGB = 7.9;  ParamB = 13  }
     "llama3.1:34b-q4_K_M"          = @{ MBPerLayer = 410; TotalLayers = 48; DiskGB = 19.5; ParamB = 34  }
     "llama3.1:70b-q4_K_M"          = @{ MBPerLayer = 490; TotalLayers = 80; DiskGB = 39.0; ParamB = 70  }
+    "deepseek-coder:6.7b-instruct-q4_K_M" = @{ MBPerLayer = 120; TotalLayers = 32; DiskGB = 3.8;  ParamB = 6.7 }
+    "nomic-embed-text"              = @{ MBPerLayer = 23;  TotalLayers = 12; DiskGB = 0.27; ParamB = 0.1 }
 }
 
 $NIMFallbackModel = "meta/llama-3.1-70b-instruct"
@@ -218,11 +220,16 @@ $StackComponents = switch ($StackTier) {
     "lite"     { @("ollama") }
 }
 
-$ModelsToPull = @("phi3:mini")
-if ($PrimaryModel -ne "phi3:mini") { $ModelsToPull += $PrimaryModel }
-if ($PrimaryModel -notmatch "mistral" -and $RAM_GB -ge 16) {
-    $ModelsToPull += "mistral:7b-instruct-q4_K_M"
+$ModelStack = [System.Collections.Generic.List[hashtable]]::new()
+$ModelStack.Add(@{ Role = "general";   Model = $PrimaryModel })
+if ($MaxFreeDiskGB -ge 4) {
+    $ModelStack.Add(@{ Role = "code";      Model = "deepseek-coder:6.7b-instruct-q4_K_M" })
 }
+$ModelStack.Add(@{ Role = "embedding"; Model = "nomic-embed-text" })
+
+$TotalDiskGB = 0.0
+foreach ($entry in $ModelStack) { $TotalDiskGB += $ModelData[$entry.Model].DiskGB }
+$TotalDiskGB = [math]::Round($TotalDiskGB, 1)
 
 $OllamaThreads = [math]::Max($CPU_Threads - 2, 2)
 
@@ -255,9 +262,11 @@ foreach ($d in $DiskList) {
 }
 
 $ModelsBlock = ""
-foreach ($m in $ModelsToPull) {
+foreach ($entry in $ModelStack) {
+    $m      = $entry.Model
     $layers = Get-GPULayers -Model $m -UsableVRAM $UsableVRAM_MB
-    $ModelsBlock += "    - model: `"$m`"`n"
+    $ModelsBlock += "    - role: `"$($entry.Role)`"`n"
+    $ModelsBlock += "      model: `"$m`"`n"
     $ModelsBlock += "      gpu_layers: $layers`n"
     $ModelsBlock += "      disk_gb: $($ModelData[$m].DiskGB)`n"
 }
@@ -305,6 +314,8 @@ ollama:
     OLLAMA_KEEP_ALIVE: "5m"
   models_to_pull:
 $ModelsBlock
+  total_disk_required_gb: $TotalDiskGB
+
 stack:
   tier: "$StackTier"
   components:
@@ -368,6 +379,20 @@ if (-not $Silent) {
     Write-Host "  Inference mode : $InferenceMode" -ForegroundColor Green
     Write-Host "  Speed estimate : $TokensPerSec" -ForegroundColor Green
     Write-Host "  Stack tier     : $StackTier ($($StackComponents -join ', '))" -ForegroundColor Green
+    Write-Host ""
+    Write-Host "  --- MODEL STACK ---" -ForegroundColor Yellow
+    Write-Host ""
+    foreach ($entry in $ModelStack) {
+        $m       = $entry.Model
+        $mLayers = Get-GPULayers -Model $m -UsableVRAM $UsableVRAM_MB
+        $mTotal  = $ModelData[$m].TotalLayers
+        $mMode   = if ($mLayers -ge $mTotal) { "full-gpu" } elseif ($mLayers -gt 0) { "hybrid" } else { "cpu-only" }
+        $mTag    = ("  [" + $entry.Role.ToUpper() + "]").PadRight(14)
+        Write-Host "$mTag $m" -ForegroundColor Green
+        Write-Host "               $mLayers / $mTotal layers   $mMode" -ForegroundColor White
+    }
+    Write-Host ""
+    Write-Host "  Total disk required: ${TotalDiskGB} GB" -ForegroundColor White
     Write-Host ""
     Write-Host "  --- OLLAMA ENV VARS ---" -ForegroundColor Yellow
     Write-Host ""
