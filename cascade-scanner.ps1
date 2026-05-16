@@ -342,6 +342,15 @@ Write-Host "[Cascade Scanner] Config written to: $OutputPath" -ForegroundColor G
 
 if (-not $Silent) {
     Write-Host ""
+    Write-Host "           |\___/|    " -ForegroundColor Magenta
+    Write-Host "           )     (    " -ForegroundColor Magenta
+    Write-Host "          =\     /=   " -ForegroundColor Magenta
+    Write-Host "            )===(     " -ForegroundColor Magenta
+    Write-Host "           /     \    " -ForegroundColor Magenta
+    Write-Host "           |     |    " -ForegroundColor Magenta
+    Write-Host "          /       \   " -ForegroundColor Magenta
+    Write-Host "          \       /   " -ForegroundColor Magenta
+    Write-Host ""
     Write-Host "======================================================" -ForegroundColor Cyan
     Write-Host "          CASCADE SCANNER - ASSESSMENT RESULTS        " -ForegroundColor Cyan
     Write-Host "======================================================" -ForegroundColor Cyan
