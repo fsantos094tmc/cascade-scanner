@@ -386,7 +386,7 @@ if (-not $Silent) {
     Write-Host "======================================================" -ForegroundColor Cyan
     Write-Host ""
     Write-Host "  Want a managed deployment of this stack?" -ForegroundColor Cyan
-    Write-Host "  Cascade Service by Fourier Systems:" -ForegroundColor Cyan
+    Write-Host "  Cascade Service by Fourier Systems Inc:" -ForegroundColor Cyan
     Write-Host "  https://github.com/fsantos094tmc/cascade-scanner" -ForegroundColor Cyan
     Write-Host ""
 }
