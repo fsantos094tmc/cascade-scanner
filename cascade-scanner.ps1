@@ -1,6 +1,6 @@
 # =============================================================
 # cascade-scanner.ps1
-# Version: 1.0.0
+# Version: 1.1.0-beta.1
 # License: MIT
 # Repository: https://github.com/fsantos094tmc/cascade-scanner
 #
@@ -30,12 +30,14 @@ param(
 # =============================================================
 
 $ModelData = @{
-    "phi3:mini"                    = @{ MBPerLayer = 65;  TotalLayers = 32; DiskGB = 2.3;  ParamB = 3.8 }
-    "mistral:7b-instruct-q4_K_M"   = @{ MBPerLayer = 95;  TotalLayers = 32; DiskGB = 4.1;  ParamB = 7   }
-    "llama3.1:8b-instruct-q4_K_M"  = @{ MBPerLayer = 110; TotalLayers = 32; DiskGB = 4.7;  ParamB = 8   }
-    "llama3.1:13b-q4_K_M"          = @{ MBPerLayer = 180; TotalLayers = 40; DiskGB = 7.9;  ParamB = 13  }
-    "llama3.1:34b-q4_K_M"          = @{ MBPerLayer = 450; TotalLayers = 48; DiskGB = 19.5; ParamB = 34  }
-    "llama3.1:70b-q4_K_M"          = @{ MBPerLayer = 580; TotalLayers = 80; DiskGB = 39.0; ParamB = 70  }
+    # MBPerLayer = ceil(GGUF_file_size_MB / TotalLayers) — derived from actual GGUF sizes,
+    # rounded up so layer-fit estimates err toward caution rather than OOM.
+    "phi3:mini"                    = @{ MBPerLayer = 70;  TotalLayers = 32; DiskGB = 2.3;  ParamB = 3.8 }
+    "mistral:7b-instruct-q4_K_M"   = @{ MBPerLayer = 130; TotalLayers = 32; DiskGB = 4.1;  ParamB = 7   }
+    "llama3.1:8b-instruct-q4_K_M"  = @{ MBPerLayer = 155; TotalLayers = 32; DiskGB = 4.7;  ParamB = 8   }
+    "llama3.1:13b-q4_K_M"          = @{ MBPerLayer = 200; TotalLayers = 40; DiskGB = 7.9;  ParamB = 13  }
+    "llama3.1:34b-q4_K_M"          = @{ MBPerLayer = 410; TotalLayers = 48; DiskGB = 19.5; ParamB = 34  }
+    "llama3.1:70b-q4_K_M"          = @{ MBPerLayer = 490; TotalLayers = 80; DiskGB = 39.0; ParamB = 70  }
 }
 
 $NIMFallbackModel = "meta/llama-3.1-70b-instruct"
@@ -48,40 +50,99 @@ $NIMEndpoint      = "https://integrate.api.nvidia.com/v1"
 Write-Host ""
 Write-Host "[Cascade Scanner] Scanning hardware..." -ForegroundColor Cyan
 
-# GPU - pick the one with the most VRAM
-$GPURaw = Get-CimInstance Win32_VideoController |
-    Where-Object { $_.AdapterRAM -gt 0 -and $_.Name -notmatch "Microsoft|Basic|Remote" } |
-    Sort-Object AdapterRAM -Descending |
-    Select-Object -First 1
+# =============================================================
+# VRAM DETECTION — registry-primary approach
+#
+# Win32_VideoController.AdapterRAM is a uint32 and overflows for
+# any GPU with more than 4 GB, silently returning ~4 GB for a
+# 24 GB card. The registry QWORD does not overflow.
+# =============================================================
 
-if (-not $GPURaw) {
-    $GPURaw = Get-CimInstance Win32_VideoController | Select-Object -First 1
+$RegVRAMLookup = @{}
+$GPU_RegPath   = "HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
+try {
+    Get-ChildItem $GPU_RegPath -ErrorAction Stop |
+        Where-Object { $_.PSChildName -match '^\d{4}$' } |
+        ForEach-Object {
+            $p = Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue
+            if ($p."DriverDesc" -and $p."HardwareInformation.qwMemorySize") {
+                $RegVRAMLookup[$p."DriverDesc"] = [long]$p."HardwareInformation.qwMemorySize"
+            }
+        }
+} catch {}
+
+# Correction table: fallback when registry lookup misses a GPU.
+# Ordered most-specific first so partial matches do not shadow exact ones.
+$KnownVRAM = [ordered]@{
+    "RTX 4060 Ti 16GB" = 16384; "RTX 4060 Ti" = 8192;  "RTX 4060" = 8192
+    "RTX 4070 Ti Super" = 16384; "RTX 4070 Super" = 12288
+    "RTX 4070 Ti" = 12288; "RTX 4070" = 12288
+    "RTX 4080 Super" = 16384; "RTX 4080" = 16384; "RTX 4090" = 24576
+    "RTX 3060 Ti" = 8192; "RTX 3060 12GB" = 12288; "RTX 3060" = 12288
+    "RTX 3070 Ti" = 8192; "RTX 3070" = 8192
+    "RTX 3080 Ti" = 12288; "RTX 3080 12GB" = 12288; "RTX 3080" = 10240
+    "RTX 3090 Ti" = 24576; "RTX 3090" = 24576
+    "RTX 2080 Ti" = 11264; "RTX 2080 Super" = 8192; "RTX 2080" = 8192
+    "RTX 2070 Super" = 8192; "RTX 2070" = 8192
+    "RTX 2060 Super" = 8192; "RTX 2060" = 6144
+    "GTX 1660 Ti" = 6144; "GTX 1660 Super" = 6144; "GTX 1660" = 6144
+    "GTX 1650 Super" = 4096; "GTX 1650" = 4096
+    "RX 7900 XTX" = 24576; "RX 7900 XT" = 20480; "RX 7900 GRE" = 16384
+    "RX 7800 XT" = 16384; "RX 7700 XT" = 12288; "RX 7600" = 8192
+    "RX 6950 XT" = 16384; "RX 6900 XT" = 16384
+    "RX 6800 XT" = 16384; "RX 6800" = 16384
+    "RX 6700 XT" = 12288; "RX 6600 XT" = 8192; "RX 6600" = 8192
+    "Arc A770" = 16384; "Arc A750" = 8192; "Arc A580" = 8192; "Arc A380" = 6144
 }
 
-$GPUName    = if ($GPURaw) { $GPURaw.Name } else { "Unknown" }
-$VRAM_Bytes = if ($GPURaw -and $GPURaw.AdapterRAM) { $GPURaw.AdapterRAM } else { 0 }
-$VRAM_MB    = [math]::Round($VRAM_Bytes / 1MB)
-$VRAM_GB    = [math]::Round($VRAM_Bytes / 1GB, 1)
-
-# WMI under-reports VRAM on many consumer NVIDIA cards.
-# Cross-reference the GPU name against a known-VRAM lookup table.
-if ($VRAM_MB -le 2048 -and $GPUName -match "1650|1660|2060|2070|2080|3060|3070|3080|3090|4060|4070|4080|4090") {
-    Write-Host "[Cascade Scanner] WMI VRAM appears underreported - correcting via GPU model..." -ForegroundColor Yellow
-    $KnownVRAM = @{
-        "1650" = 4096; "1660" = 6144; "2060" = 6144; "2070" = 8192
-        "2080" = 8192; "3060" = 12288; "3070" = 8192; "3080" = 10240
-        "3090" = 24576; "4060" = 8192; "4060 Ti" = 8192; "4070" = 12288
-        "4080" = 16384; "4090" = 24576
+function Get-BestVRAM_MB {
+    param([string]$GPUName, [long]$WmiBytes)
+    # 1. Registry exact match
+    if ($RegVRAMLookup.ContainsKey($GPUName)) {
+        return [math]::Round($RegVRAMLookup[$GPUName] / 1MB)
     }
-    foreach ($key in $KnownVRAM.Keys) {
-        if ($GPUName -match $key) {
-            $VRAM_MB = $KnownVRAM[$key]
-            $VRAM_GB = [math]::Round($VRAM_MB / 1024, 1)
-            Write-Host "[Cascade Scanner] Corrected VRAM to ${VRAM_MB}MB based on GPU model." -ForegroundColor Yellow
-            break
+    # 2. Registry partial match (driver desc may differ slightly from WMI name)
+    foreach ($desc in $RegVRAMLookup.Keys) {
+        if ($GPUName -like "*$desc*" -or $desc -like "*$GPUName*") {
+            return [math]::Round($RegVRAMLookup[$desc] / 1MB)
         }
     }
+    # 3. Known-model correction table
+    foreach ($model in $KnownVRAM.Keys) {
+        if ($GPUName -match [regex]::Escape($model)) {
+            Write-Host "[Cascade Scanner] Registry unavailable - correction table match: ${model} = $($KnownVRAM[$model]) MB" -ForegroundColor Yellow
+            return $KnownVRAM[$model]
+        }
+    }
+    # 4. WMI AdapterRAM last resort (overflows at 4 GB; may be wrong)
+    $wmiMB = [math]::Round($WmiBytes / 1MB)
+    if ($wmiMB -gt 0) {
+        Write-Host "[Cascade Scanner] Warning: VRAM for `"$GPUName`" could not be verified - WMI value ($wmiMB MB) may be inaccurate." -ForegroundColor Yellow
+        return $wmiMB
+    }
+    return 0
 }
+
+# Enumerate all real GPUs; resolve VRAM for each, then pick highest as primary.
+$AllGPURaw = Get-CimInstance Win32_VideoController |
+    Where-Object { $_.Name -notmatch "Microsoft|Basic|Remote|Virtual" }
+
+if (-not $AllGPURaw) {
+    $AllGPURaw = Get-CimInstance Win32_VideoController | Select-Object -First 1
+}
+
+$GPURaw = $AllGPURaw |
+    ForEach-Object {
+        $wmiBytes = if ($_.AdapterRAM) { [long]$_.AdapterRAM } else { 0L }
+        $resolvedMB = Get-BestVRAM_MB -GPUName $_.Name -WmiBytes $wmiBytes
+        $_ | Add-Member -NotePropertyName ResolvedVRAM_MB -NotePropertyValue $resolvedMB -PassThru
+    } |
+    Sort-Object ResolvedVRAM_MB -Descending |
+    Select-Object -First 1
+
+$GPUName = if ($GPURaw) { $GPURaw.Name } else { "Unknown" }
+$VRAM_MB = if ($GPURaw) { $GPURaw.ResolvedVRAM_MB } else { 0 }
+$VRAM_GB = [math]::Round($VRAM_MB / 1024, 1)
 
 $IsNVIDIA = $GPUName -match "NVIDIA|GeForce|Quadro|Tesla"
 $HasCUDA  = $IsNVIDIA
@@ -111,10 +172,12 @@ $MaxFreeDiskGB = ($DiskList | Measure-Object -Property FreeGB -Maximum).Maximum
 
 # =============================================================
 # CALCULATIONS
-# Reserve 15% of VRAM for KV cache and activations.
 # =============================================================
 
-$UsableVRAM_MB = [math]::Round($VRAM_MB * 0.85)
+# Reserve 25% for KV cache and activations. 15% is only sufficient at short context
+# lengths; at 32K tokens (Llama 3.1 default) KV cache alone can consume 40-80% of
+# the weight footprint. 25% is a safer floor for general-purpose recommendations.
+$UsableVRAM_MB = [math]::Round($VRAM_MB * 0.75)
 
 function Get-GPULayers {
     param([string]$Model, [int]$UsableVRAM)
@@ -207,7 +270,7 @@ foreach ($c in $StackComponents) {
 $YAML = @"
 # ===========================================================
 # Cascade Deployment Spec v1
-# Generated by Cascade Scanner v1.0.0
+# Generated by Cascade Scanner v1.1.0-beta.1
 # https://github.com/fsantos094tmc/cascade-scanner
 # ===========================================================
 # Generated : $Timestamp
@@ -266,7 +329,7 @@ performance:
 upgrade_path: "$UpgradePath"
 
 scanner:
-  version: "1.0.0"
+  version: "1.1.0-beta.1"
   scan_timestamp: "$Timestamp"
 "@
 
