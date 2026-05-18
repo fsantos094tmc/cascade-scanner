@@ -236,8 +236,9 @@ $DiskList = foreach ($d in $Disks) {
     }
 }
 $MaxFreeDiskGB   = ($DiskList | Measure-Object -Property FreeGB -Maximum).Maximum
-$BestDrive       = ($DiskList | Sort-Object FreeGB -Descending | Select-Object -First 1).Drive
-$OllamaModelsDir = "$BestDrive\ollama\models"
+$BestDrive           = ($DiskList | Sort-Object FreeGB -Descending | Select-Object -First 1).Drive
+$OllamaModelsDir     = "$BestDrive\ollama\models"
+$OllamaModelsDirYaml = $OllamaModelsDir -replace '\\', '/'   # forward slashes are valid Windows paths and safe in YAML
 
 # =============================================================
 # PYTHON + DOCKER DETECTION
@@ -338,8 +339,8 @@ $StackTier = if ($RAM_GB -ge 32)     { "full" } `
              else                    { "lite" }
 
 $StackComponents = switch ($StackTier) {
-    "full"     { @("ollama", "open-webui", "flowise", "n8n") }
-    "standard" { @("ollama", "open-webui") }
+    "full"     { @("ollama", "cascade-chat-ui", "flowise", "n8n") }
+    "standard" { @("ollama", "cascade-chat-ui") }
     "lite"     { @("ollama") }
 }
 
@@ -440,13 +441,13 @@ ollama:
   primary_model: "$PrimaryModel"
   inference_mode: "$InferenceMode"
   num_gpu_layers: $NumGPULayers
-  models_dir: "$OllamaModelsDir"
+  models_dir: "$OllamaModelsDirYaml"
   environment:
     OLLAMA_NUM_GPU: "$NumGPULayers"
     OLLAMA_NUM_THREAD: "$OllamaThreads"
     OLLAMA_MAX_LOADED_MODELS: "2"
     OLLAMA_KEEP_ALIVE: "5m"
-    OLLAMA_MODELS: "$OllamaModelsDir"
+    OLLAMA_MODELS: "$OllamaModelsDirYaml"
   models_to_pull:
 $ModelsBlock
   total_disk_required_gb: $TotalDiskGB
