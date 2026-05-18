@@ -1,6 +1,6 @@
 # =============================================================
 # cascade-scanner.ps1
-# Version: 1.1.0-beta.1
+# Version: 1.2.0-beta.1
 # License: MIT
 # Repository: https://github.com/fsantos094tmc/cascade-scanner
 #
@@ -19,6 +19,14 @@ param(
     [string]$OutputPath = ".\cascade_config_$(hostname)_$(Get-Date -Format 'yyyyMMdd').yaml",
     [switch]$Silent
 )
+
+# =============================================================
+# PRIVILEGE DETECTION
+# =============================================================
+
+$CurrentPrincipal = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
+$IsAdmin          = $CurrentPrincipal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+$InstallScope     = if ($IsAdmin) { "system" } else { "user" }
 
 # =============================================================
 # MODEL REFERENCE DATA
@@ -149,6 +157,63 @@ $VRAM_GB = [math]::Round($VRAM_MB / 1024, 1)
 $IsNVIDIA = $GPUName -match "NVIDIA|GeForce|Quadro|Tesla"
 $HasCUDA  = $IsNVIDIA
 
+# =============================================================
+# GPU DRIVER VERSION + CUDA COMPATIBILITY
+# nvidia-smi returns the actual driver number (e.g. "561.09").
+# WMI DriverVersion is a fallback ("31.0.15.6109" format).
+# Minimum for Ollama GPU inference: CUDA 11.3 (driver 452.39).
+# =============================================================
+$DriverVersion = "unknown"
+$CUDAVersion   = "n/a"
+$DriverOK      = $true   # non-NVIDIA: no CUDA requirement
+
+if ($IsNVIDIA) {
+    $DriverOK = $false
+    $nvidiaSmi = Get-Command nvidia-smi -ErrorAction SilentlyContinue
+    if ($nvidiaSmi) {
+        try {
+            $smiOut = & nvidia-smi --query-gpu=driver_version --format=csv,noheader,nounits 2>$null
+            if ($smiOut -match '^\d+\.\d+') { $DriverVersion = $smiOut.Trim() }
+        } catch {}
+    }
+    if ($DriverVersion -eq "unknown" -and $GPURaw -and $GPURaw.DriverVersion) {
+        # WMI format: "31.0.15.6109" — last two numeric segments encode the driver number.
+        # Segment[2]*100 + Segment[3]/100 approximates the NVIDIA driver version.
+        $wmiParts = $GPURaw.DriverVersion -split '\.'
+        if ($wmiParts.Count -ge 4) {
+            # NVIDIA Windows format: "MM.NN.PP.QQQQ" encodes driver as last 5 digits of PPQQQQ.
+            # e.g., "31.0.15.6094" → "156094" → last 5 = "56094" → "560.94"
+            $combined = [string]$wmiParts[2] + ([string]$wmiParts[3]).PadLeft(4, '0')
+            if ($combined.Length -ge 5) {
+                $last5 = $combined.Substring($combined.Length - 5)
+                $DriverVersion = "$($last5.Substring(0,3)).$($last5.Substring(3))"
+            } else {
+                $DriverVersion = $GPURaw.DriverVersion
+            }
+        } else {
+            $DriverVersion = $GPURaw.DriverVersion
+        }
+    }
+
+    $driverNum = 0.0
+    if ($DriverVersion -match '^(\d+\.\d+)$') { $driverNum = [double]$DriverVersion }
+
+    $CUDAVersion = switch ($true) {
+        ($driverNum -ge 560.94) { "12.6"; break }
+        ($driverNum -ge 550.54) { "12.4"; break }
+        ($driverNum -ge 535.54) { "12.2"; break }
+        ($driverNum -ge 527.41) { "12.0"; break }
+        ($driverNum -ge 522.06) { "11.8"; break }
+        ($driverNum -ge 452.39) { "11.3"; break }
+        default                 { "pre-11.3 (update required)" }
+    }
+    $DriverOK = ($driverNum -ge 452.39)
+
+    if (-not $DriverOK) {
+        Write-Host "[Cascade Scanner] Warning: NVIDIA driver $DriverVersion may be too old for GPU inference (need 452.39+)." -ForegroundColor Yellow
+    }
+}
+
 # CPU
 $CPURaw        = Get-CimInstance Win32_Processor | Select-Object -First 1
 $CPU_Name      = $CPURaw.Name.Trim()
@@ -170,7 +235,65 @@ $DiskList = foreach ($d in $Disks) {
         UsedPct = [math]::Round((($d.Size - $d.FreeSpace) / $d.Size) * 100)
     }
 }
-$MaxFreeDiskGB = ($DiskList | Measure-Object -Property FreeGB -Maximum).Maximum
+$MaxFreeDiskGB   = ($DiskList | Measure-Object -Property FreeGB -Maximum).Maximum
+$BestDrive       = ($DiskList | Sort-Object FreeGB -Descending | Select-Object -First 1).Drive
+$OllamaModelsDir = "$BestDrive\ollama\models"
+
+# =============================================================
+# PYTHON + DOCKER DETECTION
+# pip is the primary install path; Docker is the fallback.
+# =============================================================
+
+$PythonAvailable = $false
+$PythonVersion   = "unknown"
+foreach ($cmd in @("python", "py", "python3")) {
+    $pycmd = Get-Command $cmd -ErrorAction SilentlyContinue
+    if ($pycmd) {
+        try {
+            $verOut = & $cmd --version 2>&1
+            if ($verOut -match 'Python (\d+\.\d+)') {
+                $PythonVersion = $Matches[1]
+                $parts = $PythonVersion -split '\.'
+                if ([int]$parts[0] -eq 3 -and [int]$parts[1] -ge 10) {
+                    $PythonAvailable = $true
+                    break
+                }
+            }
+        } catch {}
+    }
+}
+
+$DockerAvailable = $false
+$DockerCmd = Get-Command docker -ErrorAction SilentlyContinue
+if ($DockerCmd) {
+    try {
+        $null = docker info 2>$null
+        $DockerAvailable = ($LASTEXITCODE -eq 0)
+    } catch {}
+}
+
+$InstallMethod = if ($PythonAvailable) { "pip" } elseif ($DockerAvailable) { "docker" } else { "manual" }
+
+# =============================================================
+# PORT CONFLICT DETECTION
+# =============================================================
+
+$EndpointPorts = [ordered]@{
+    "ollama"          = 11434
+    "cascade-chat-ui" = 8501
+    "flowise"         = 3000
+    "n8n"             = 5678
+}
+$PortConflicts = [System.Collections.Generic.List[hashtable]]::new()
+foreach ($svc in $EndpointPorts.Keys) {
+    $port  = $EndpointPorts[$svc]
+    $inUse = $false
+    try {
+        $inUse = [bool](Get-NetTCPConnection -LocalPort $port -ErrorAction SilentlyContinue)
+    } catch {}
+    $PortConflicts.Add(@{ Service = $svc; Port = $port; InUse = $inUse })
+}
+$ConflictedPorts = @($PortConflicts | Where-Object { $_.InUse })
 
 # =============================================================
 # CALCULATIONS
@@ -276,10 +399,17 @@ foreach ($c in $StackComponents) {
     $StackBlock += "    - $c`n"
 }
 
+$PortConflictsBlock = ""
+foreach ($entry in $PortConflicts) {
+    $PortConflictsBlock += "    - service: `"$($entry.Service)`"`n"
+    $PortConflictsBlock += "      port: $($entry.Port)`n"
+    $PortConflictsBlock += "      in_use: $($entry.InUse.ToString().ToLower())`n"
+}
+
 $YAML = @"
 # ===========================================================
 # Cascade Deployment Spec v1
-# Generated by Cascade Scanner v1.1.0-beta.1
+# Generated by Cascade Scanner v1.2.0-beta.1
 # https://github.com/fsantos094tmc/cascade-scanner
 # ===========================================================
 # Generated : $Timestamp
@@ -295,6 +425,9 @@ hardware:
     vram_gb: $VRAM_GB
     usable_vram_mb: $UsableVRAM_MB
     cuda_available: $($HasCUDA.ToString().ToLower())
+    driver_version: "$DriverVersion"
+    cuda_version: "$CUDAVersion"
+    driver_ok: $($DriverOK.ToString().ToLower())
   cpu:
     name: "$CPU_Name"
     cores: $CPU_Cores
@@ -307,23 +440,29 @@ ollama:
   primary_model: "$PrimaryModel"
   inference_mode: "$InferenceMode"
   num_gpu_layers: $NumGPULayers
+  models_dir: "$OllamaModelsDir"
   environment:
     OLLAMA_NUM_GPU: "$NumGPULayers"
     OLLAMA_NUM_THREAD: "$OllamaThreads"
     OLLAMA_MAX_LOADED_MODELS: "2"
     OLLAMA_KEEP_ALIVE: "5m"
+    OLLAMA_MODELS: "$OllamaModelsDir"
   models_to_pull:
 $ModelsBlock
   total_disk_required_gb: $TotalDiskGB
 
 stack:
   tier: "$StackTier"
+  install_method: "$InstallMethod"
+  install_scope: "$InstallScope"
+  autostart: $($IsAdmin.ToString().ToLower())
   components:
-$StackBlock  endpoints:
-    ollama:     "http://localhost:11434"
-    open_webui: "http://localhost:8080"
-    flowise:    "http://localhost:3000"
-    n8n:        "http://localhost:5678"
+$StackBlock  port_conflicts:
+$PortConflictsBlock  endpoints:
+    ollama:           "http://localhost:11434"
+    cascade_chat_ui:  "http://localhost:8501"
+    flowise:          "http://localhost:3000"
+    n8n:              "http://localhost:5678"
 
 nim_fallback:
   enabled: true
@@ -339,8 +478,17 @@ performance:
 
 upgrade_path: "$UpgradePath"
 
+deployment_context:
+  is_admin: $($IsAdmin.ToString().ToLower())
+  install_scope: "$InstallScope"
+  python_available: $($PythonAvailable.ToString().ToLower())
+  python_version: "$PythonVersion"
+  docker_available: $($DockerAvailable.ToString().ToLower())
+  install_method: "$InstallMethod"
+  autostart: $($IsAdmin.ToString().ToLower())
+
 scanner:
-  version: "1.1.0-beta.1"
+  version: "1.2.0-beta.1"
   scan_timestamp: "$Timestamp"
 "@
 
@@ -368,9 +516,25 @@ if (-not $Silent) {
     Write-Host ""
     Write-Host "  GPU     : $GPUName" -ForegroundColor White
     Write-Host "  VRAM    : ${VRAM_GB}GB total / ${UsableVRAM_MB}MB usable" -ForegroundColor White
+    if ($IsNVIDIA) {
+        $driverColor = if ($DriverOK) { "White" } else { "Red" }
+        Write-Host "  Driver  : $DriverVersion  (CUDA $CUDAVersion)" -ForegroundColor $driverColor
+    }
     Write-Host "  CPU     : $CPU_Name" -ForegroundColor White
     Write-Host "  Threads : $CPU_Cores cores / $CPU_Threads threads @ ${CPU_Speed_GHz}GHz" -ForegroundColor White
     Write-Host "  RAM     : ${RAM_GB}GB" -ForegroundColor White
+    $adminLabel = if ($IsAdmin) { "Yes (system-scope)" } else { "No  (user-scope only)" }
+    Write-Host "  Admin   : $adminLabel" -ForegroundColor White
+    Write-Host "  Python  : $(if ($PythonAvailable) { "available ($PythonVersion)  [pip install]" } else { 'not found' })" -ForegroundColor White
+    Write-Host "  Docker  : $(if ($DockerAvailable) { 'available' } else { 'not found' })  → install: $InstallMethod" -ForegroundColor White
+    Write-Host "  Models  : $OllamaModelsDir" -ForegroundColor White
+    if ($ConflictedPorts.Count -gt 0) {
+        Write-Host ""
+        Write-Host "  [!] PORT CONFLICTS DETECTED:" -ForegroundColor Red
+        foreach ($c in $ConflictedPorts) {
+            Write-Host "      $($c.Service) (port $($c.Port)) is already in use" -ForegroundColor Red
+        }
+    }
     Write-Host ""
     Write-Host "  --- DEPLOYMENT RECOMMENDATION ---" -ForegroundColor Yellow
     Write-Host ""

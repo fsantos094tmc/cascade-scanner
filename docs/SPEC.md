@@ -35,8 +35,11 @@ hardware:
     name: string                # GPU model name as reported by WMI
     vram_mb: integer            # video memory in megabytes (corrected if WMI under-reports)
     vram_gb: number             # video memory in gigabytes (display-friendly)
-    usable_vram_mb: integer     # vram_mb * 0.85 (reserves headroom for KV cache / activations)
+    usable_vram_mb: integer     # vram_mb * 0.75 (reserves 25% for KV cache / activations)
     cuda_available: boolean     # true if NVIDIA GPU detected
+    driver_version: string      # NVIDIA driver version (e.g. "561.09"); "n/a" for non-NVIDIA
+    cuda_version: string        # CUDA version supported by driver (e.g. "12.6"); "n/a" for non-NVIDIA
+    driver_ok: boolean          # false if NVIDIA driver is below 452.39 (CUDA 11.3, Ollama minimum)
   cpu:
     name: string                # processor model
     cores: integer              # physical cores
@@ -62,6 +65,8 @@ ollama:
     OLLAMA_NUM_THREAD: string
     OLLAMA_MAX_LOADED_MODELS: string
     OLLAMA_KEEP_ALIVE: string
+    OLLAMA_MODELS: string       # must match models_dir
+  models_dir: string            # absolute path where Ollama will store model files (maps to OLLAMA_MODELS)
   models_to_pull:               # ordered list of models to download
     - model: string
       gpu_layers: integer
@@ -88,7 +93,14 @@ num_gpu_layers = min(
 ```yaml
 stack:
   tier: enum                    # "lite" | "standard" | "full"
+  install_method: enum          # "docker" | "native"
+  install_scope: enum           # "system" (admin) | "user" (no admin)
+  autostart: boolean            # true = register as Windows service / startup task
   components: [string]          # subset of: ollama, open-webui, flowise, n8n
+  port_conflicts:               # pre-flight port availability check
+    - service: string           # component name
+      port: integer
+      in_use: boolean           # true = port occupied; deployment script must abort or remap
   endpoints:
     ollama: string              # default: "http://localhost:11434"
     open_webui: string          # default: "http://localhost:8080"
@@ -144,6 +156,19 @@ Human-readable string. No structured format. Example:
 
 ```yaml
 upgrade_path: "RTX 4060 Ti 16GB (~$450 USD) - enables 13B full precision + 34B quantized"
+```
+
+## `deployment_context`
+
+Facts about the environment at scan time that inform HOW to deploy (not what hardware exists).
+
+```yaml
+deployment_context:
+  is_admin: boolean             # true if scanner ran with administrator privileges
+  install_scope: enum           # "system" | "user" — mirrors stack.install_scope
+  docker_available: boolean     # true if Docker daemon responded to `docker info`
+  install_method: enum          # "docker" | "native" — mirrors stack.install_method
+  autostart: boolean            # whether to register services for system startup
 ```
 
 ## `scanner`
