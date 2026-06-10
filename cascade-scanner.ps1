@@ -315,9 +315,17 @@ function Get-GPULayers {
 
 function Get-PrimaryModel {
     param([int]$VRAM, [int]$RAM, [int]$DiskFree)
-    if ($RAM -ge 32 -and $DiskFree -ge 5)  { return "llama3.1:8b-instruct-q4_K_M" }
-    if ($RAM -ge 16 -and $DiskFree -ge 5)  { return "mistral:7b-instruct-q4_K_M" }
-    return "phi3:mini"
+    $usable = [math]::Round($VRAM * 0.75)
+    # Select candidate based on RAM and disk, then step down if VRAM cannot offload any layers.
+    # Recommending a large model with 0 GPU layers (cpu-only) misleads non-technical users.
+    $candidate = if ($RAM -ge 32 -and $DiskFree -ge 5) { "llama3.1:8b-instruct-q4_K_M" } `
+                 elseif ($RAM -ge 16 -and $DiskFree -ge 5) { "mistral:7b-instruct-q4_K_M" } `
+                 else { "phi3:mini" }
+    if ((Get-GPULayers -Model $candidate -UsableVRAM $usable) -eq 0) {
+        if ($candidate -eq "llama3.1:8b-instruct-q4_K_M") { $candidate = "mistral:7b-instruct-q4_K_M" }
+        if ((Get-GPULayers -Model $candidate -UsableVRAM $usable) -eq 0) { $candidate = "phi3:mini" }
+    }
+    return $candidate
 }
 
 $PrimaryModel  = Get-PrimaryModel -VRAM $VRAM_MB -RAM $RAM_GB -DiskFree $MaxFreeDiskGB
@@ -466,7 +474,7 @@ $PortConflictsBlock  endpoints:
     n8n:              "http://localhost:5678"
 
 nim_fallback:
-  enabled: true
+  enabled: false
   endpoint: "$NIMEndpoint"
   model: "$NIMFallbackModel"
   note: "$ComplianceNote"
